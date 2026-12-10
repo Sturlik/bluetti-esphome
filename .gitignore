@@ -1,0 +1,8 @@
+.venv/
+.esphome/
+.pio/
+.platformio/
+__pycache__/
+# Session secrets from handshake captures
+tests/vectors/private/
+secrets.yaml

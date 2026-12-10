@@ -1,0 +1,15 @@
+[project]
+name = "bluetti-esphome"
+version = "0.1.0"
+description = "Cloud-free ESPHome component for BLUETTI PR100V2 power stations"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "esphome",
+]
+
+[dependency-groups]
+dev = [
+    "esptool",
+    "cryptography",
+    "crcmod",
+]

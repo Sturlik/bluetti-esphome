@@ -1,0 +1,34 @@
+# One PR100V2 unit. Include once per unit with packages (see bluetti-units.yaml).
+# Variables: id (short, unique, no spaces), name (shown in Home Assistant), mac.
+ble_client:
+  - mac_address: ${mac}
+    id: ${id}_ble
+
+bluetti_ble:
+  - id: ${id}
+    ble_client_id: ${id}_ble
+    update_interval: 10s
+    connected:
+      name: "${name} Connected"
+    soc:
+      name: "${name} Battery"
+    time_remaining:
+      name: "${name} Time Remaining"
+    ac_output_power:
+      name: "${name} AC Output Power"
+    dc_output_power:
+      name: "${name} DC Output Power"
+    ac_input_power:
+      name: "${name} AC Input Power"
+    dc_input_power:
+      name: "${name} DC Input Power"
+    ac_input_voltage:
+      name: "${name} AC Input Voltage"
+    ac_switch:
+      name: "${name} AC Output"
+    # Releases the unit so the Bluetti app can connect. Survives reboots.
+    pause_switch:
+      name: "${name} Pause (release for app)"
+      restore_mode: RESTORE_DEFAULT_OFF
+    # dc_switch writes register 2012. Never tested on hardware, and a Raspberry Pi
+    # may be powered from the DC port. Leave it out unless you have checked.
