@@ -1,5 +1,5 @@
 #pragma once
-// Crypto primitives for the BLUETTI BLE handshake. Wraps mbedTLS 3.x. No ESPHome includes.
+// Crypto primitives for the BLUETTI BLE handshake. Wraps the PSA Crypto API (mbedTLS 4). No ESPHome includes.
 #include <cstddef>
 #include <cstdint>
 

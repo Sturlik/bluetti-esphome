@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Cloud-free ESPHome component for BLUETTI PR100V2 power stations"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "esphome",
+    "esphome==2026.12.1",
 ]
 
 [dependency-groups]
@@ -12,4 +12,13 @@ dev = [
     "esptool",
     "cryptography",
     "crcmod",
+]
+
+[tool.uv]
+# esphome 2026.12.1 pins cryptography==50.0.2, but aioesphomeapi 46.34.0 caps it
+# below 49 on Intel macOS, so no solution exists there. Resolve only for the
+# platforms in use.
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux'",
 ]

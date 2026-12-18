@@ -2,13 +2,10 @@
 
 #include <cstring>
 
-#include <mbedtls/aes.h>
-#include <mbedtls/bignum.h>
-#include <mbedtls/ecdh.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/ecp.h>
-#include <mbedtls/md5.h>
-#include <mbedtls/sha256.h>
+#include <psa/crypto.h>
+
+// mbedTLS 4 (ESP-IDF 6) keeps the legacy mbedtls_* crypto headers private, so this file uses the PSA Crypto API.
+// PSA draws its own random numbers, so the RandomFn arguments in crypto.h are accepted and not used.
 
 namespace bluetti {
 
@@ -25,40 +22,63 @@ const uint8_t PUBLIC_KEY_K2[64] = {0xA7, 0x3A, 0xBF, 0x5D, 0x22, 0x32, 0xC8, 0xC
                                    0x1E, 0x18, 0xB4, 0x6B, 0x66, 0x4E, 0xAE, 0xFF, 0xE3, 0xC4, 0x89, 0xF2, 0x4F,
                                    0x69, 0x5B, 0x64, 0x11, 0xDB, 0x7E, 0x22, 0xCC, 0xC8, 0x5A, 0x85, 0x94};
 
-struct RngCtx {
-  RandomFn fn;
-};
+bool psa_ready() { return psa_crypto_init() == PSA_SUCCESS; }
 
-int rng_cb(void *ctx, unsigned char *out, size_t len) {
-  auto *c = static_cast<RngCtx *>(ctx);
-  return (c != nullptr && c->fn != nullptr && c->fn(out, len)) ? 0 : -1;
+// 64 byte X||Y to the 65 byte uncompressed point PSA expects.
+void to_uncompressed(const uint8_t pub[64], uint8_t out[65]) {
+  out[0] = 0x04;
+  memcpy(out + 1, pub, 64);
 }
 
-// Loads a 64 byte X||Y into an ECP point.
-bool read_point(const mbedtls_ecp_group *grp, mbedtls_ecp_point *pt, const uint8_t pub[64]) {
-  uint8_t buf[65];
-  buf[0] = 0x04;
-  memcpy(buf + 1, pub, 64);
-  return mbedtls_ecp_point_read_binary(grp, pt, buf, sizeof(buf)) == 0 && mbedtls_ecp_check_pubkey(grp, pt) == 0;
+// Imports a P-256 key. Returns 0 on failure.
+psa_key_id_t import_p256(psa_key_type_t type, psa_key_usage_t usage, psa_algorithm_t alg, const uint8_t *data,
+                         size_t len) {
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, type);
+  psa_set_key_bits(&attr, 256);
+  psa_set_key_usage_flags(&attr, usage);
+  psa_set_key_algorithm(&attr, alg);
+  psa_key_id_t id = 0;
+  if (psa_import_key(&attr, data, len, &id) != PSA_SUCCESS)
+    return 0;
+  return id;
 }
 
 }  // namespace
 
-void md5(const uint8_t *in, size_t len, uint8_t out[16]) { mbedtls_md5(in, len, out); }
+void md5(const uint8_t *in, size_t len, uint8_t out[16]) {
+  size_t olen = 0;
+  if (!psa_ready() || psa_hash_compute(PSA_ALG_MD5, in, len, out, 16, &olen) != PSA_SUCCESS || olen != 16)
+    memset(out, 0, 16);
+}
 
 static bool aes_cbc(bool encrypt, const uint8_t *key, size_t key_len, const uint8_t iv[16], const uint8_t *in,
                     uint8_t *out, size_t len) {
-  if (len % AES_BLOCK != 0 || (key_len != 16 && key_len != 32))
+  if (len % AES_BLOCK != 0 || (key_len != 16 && key_len != 32) || len == 0 || !psa_ready())
     return false;
-  mbedtls_aes_context ctx;
-  mbedtls_aes_init(&ctx);
-  uint8_t iv_copy[16];
-  memcpy(iv_copy, iv, 16);  // mbedTLS updates the IV in place
-  int rc = encrypt ? mbedtls_aes_setkey_enc(&ctx, key, key_len * 8) : mbedtls_aes_setkey_dec(&ctx, key, key_len * 8);
-  if (rc == 0)
-    rc = mbedtls_aes_crypt_cbc(&ctx, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, len, iv_copy, in, out);
-  mbedtls_aes_free(&ctx);
-  return rc == 0;
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attr, key_len * 8);
+  psa_set_key_usage_flags(&attr, encrypt ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attr, PSA_ALG_CBC_NO_PADDING);
+  psa_key_id_t id = 0;
+  if (psa_import_key(&attr, key, key_len, &id) != PSA_SUCCESS)
+    return false;
+
+  psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+  psa_status_t st = encrypt ? psa_cipher_encrypt_setup(&op, id, PSA_ALG_CBC_NO_PADDING)
+                            : psa_cipher_decrypt_setup(&op, id, PSA_ALG_CBC_NO_PADDING);
+  size_t n1 = 0, n2 = 0;
+  if (st == PSA_SUCCESS)
+    st = psa_cipher_set_iv(&op, iv, 16);
+  if (st == PSA_SUCCESS)
+    st = psa_cipher_update(&op, in, len, out, len, &n1);
+  if (st == PSA_SUCCESS)
+    st = psa_cipher_finish(&op, out + n1, len - n1, &n2);
+  if (st != PSA_SUCCESS)
+    psa_cipher_abort(&op);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS && n1 + n2 == len;
 }
 
 bool aes_cbc_encrypt(const uint8_t *key, size_t key_len, const uint8_t iv[16], const uint8_t *in, uint8_t *out,
@@ -72,102 +92,81 @@ bool aes_cbc_decrypt(const uint8_t *key, size_t key_len, const uint8_t iv[16], c
 }
 
 bool ecdsa_verify_k2(const uint8_t *msg, size_t msg_len, const uint8_t sig[64]) {
-  mbedtls_ecp_group grp;
-  mbedtls_ecp_point q;
-  mbedtls_mpi r, s;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_ecp_point_init(&q);
-  mbedtls_mpi_init(&r);
-  mbedtls_mpi_init(&s);
-
-  uint8_t hash[32];
-  mbedtls_sha256(msg, msg_len, hash, 0);
-
-  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 && read_point(&grp, &q, PUBLIC_KEY_K2) &&
-            mbedtls_mpi_read_binary(&r, sig, 32) == 0 && mbedtls_mpi_read_binary(&s, sig + 32, 32) == 0 &&
-            mbedtls_ecdsa_verify(&grp, hash, sizeof(hash), &q, &r, &s) == 0;
-
-  mbedtls_mpi_free(&s);
-  mbedtls_mpi_free(&r);
-  mbedtls_ecp_point_free(&q);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  if (!psa_ready())
+    return false;
+  uint8_t pub[65];
+  to_uncompressed(PUBLIC_KEY_K2, pub);
+  const psa_algorithm_t alg = PSA_ALG_ECDSA(PSA_ALG_SHA_256);
+  psa_key_id_t id = import_p256(PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1), PSA_KEY_USAGE_VERIFY_MESSAGE, alg,
+                                pub, sizeof(pub));
+  if (id == 0)
+    return false;
+  // PSA takes ECDSA signatures as raw r||s, the format this protocol uses.
+  psa_status_t st = psa_verify_message(id, alg, msg, msg_len, sig, 64);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS;
 }
 
 bool ecdsa_sign_l1(const uint8_t *msg, size_t msg_len, uint8_t sig_out[64], RandomFn rng) {
-  mbedtls_ecp_group grp;
-  mbedtls_mpi d, r, s;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_mpi_init(&d);
-  mbedtls_mpi_init(&r);
-  mbedtls_mpi_init(&s);
-
-  uint8_t hash[32];
-  mbedtls_sha256(msg, msg_len, hash, 0);
-  RngCtx rc{rng};
-
-  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-            mbedtls_mpi_read_binary(&d, PRIVATE_KEY_L1, 32) == 0 &&
-            mbedtls_ecdsa_sign(&grp, &r, &s, &d, hash, sizeof(hash), rng_cb, &rc) == 0 &&
-            mbedtls_mpi_write_binary(&r, sig_out, 32) == 0 && mbedtls_mpi_write_binary(&s, sig_out + 32, 32) == 0;
-
-  mbedtls_mpi_free(&s);
-  mbedtls_mpi_free(&r);
-  mbedtls_mpi_free(&d);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  (void) rng;
+  if (!psa_ready())
+    return false;
+  const psa_algorithm_t alg = PSA_ALG_ECDSA(PSA_ALG_SHA_256);
+  psa_key_id_t id = import_p256(PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1), PSA_KEY_USAGE_SIGN_MESSAGE, alg,
+                                PRIVATE_KEY_L1, sizeof(PRIVATE_KEY_L1));
+  if (id == 0)
+    return false;
+  size_t olen = 0;
+  psa_status_t st = psa_sign_message(id, alg, msg, msg_len, sig_out, 64, &olen);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS && olen == 64;
 }
 
 bool ecdh_generate(uint8_t priv_out[32], uint8_t pub_out[64], RandomFn rng, const uint8_t *fixed_private) {
-  mbedtls_ecp_group grp;
-  mbedtls_ecp_point q;
-  mbedtls_mpi d;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_ecp_point_init(&q);
-  mbedtls_mpi_init(&d);
-  RngCtx rc{rng};
-
-  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0;
-  if (ok && fixed_private != nullptr) {
-    ok = mbedtls_mpi_read_binary(&d, fixed_private, 32) == 0 &&
-         mbedtls_ecp_mul(&grp, &q, &d, &grp.G, rng_cb, &rc) == 0;
-  } else if (ok) {
-    ok = mbedtls_ecdh_gen_public(&grp, &d, &q, rng_cb, &rc) == 0;
+  (void) rng;
+  if (!psa_ready())
+    return false;
+  psa_key_id_t id = 0;
+  // Exportable, so the session can hold the private key as bytes between the two handshake steps.
+  const psa_key_usage_t usage = PSA_KEY_USAGE_EXPORT | PSA_KEY_USAGE_DERIVE;
+  if (fixed_private != nullptr) {
+    id = import_p256(PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1), usage, PSA_ALG_ECDH, fixed_private, 32);
+    if (id == 0)
+      return false;
+  } else {
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_usage_flags(&attr, usage);
+    psa_set_key_algorithm(&attr, PSA_ALG_ECDH);
+    if (psa_generate_key(&attr, &id) != PSA_SUCCESS)
+      return false;
   }
-  uint8_t buf[65];
-  size_t olen = 0;
-  ok = ok && mbedtls_mpi_write_binary(&d, priv_out, 32) == 0 &&
-       mbedtls_ecp_point_write_binary(&grp, &q, MBEDTLS_ECP_PF_UNCOMPRESSED, &olen, buf, sizeof(buf)) == 0 &&
-       olen == 65;
+  uint8_t pub[65];
+  size_t plen = 0, dlen = 0;
+  bool ok = psa_export_public_key(id, pub, sizeof(pub), &plen) == PSA_SUCCESS && plen == 65 && pub[0] == 0x04 &&
+            psa_export_key(id, priv_out, 32, &dlen) == PSA_SUCCESS && dlen == 32;
   if (ok)
-    memcpy(pub_out, buf + 1, 64);
-
-  mbedtls_mpi_free(&d);
-  mbedtls_ecp_point_free(&q);
-  mbedtls_ecp_group_free(&grp);
+    memcpy(pub_out, pub + 1, 64);
+  psa_destroy_key(id);
   return ok;
 }
 
 bool ecdh_shared(const uint8_t priv[32], const uint8_t peer_pub[64], uint8_t shared_out[32], RandomFn rng) {
-  mbedtls_ecp_group grp;
-  mbedtls_ecp_point qp;
-  mbedtls_mpi d, z;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_ecp_point_init(&qp);
-  mbedtls_mpi_init(&d);
-  mbedtls_mpi_init(&z);
-  RngCtx rc{rng};
-
-  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 && read_point(&grp, &qp, peer_pub) &&
-            mbedtls_mpi_read_binary(&d, priv, 32) == 0 &&
-            mbedtls_ecdh_compute_shared(&grp, &z, &qp, &d, rng_cb, &rc) == 0 &&
-            mbedtls_mpi_write_binary(&z, shared_out, 32) == 0;
-
-  mbedtls_mpi_free(&z);
-  mbedtls_mpi_free(&d);
-  mbedtls_ecp_point_free(&qp);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  (void) rng;
+  if (!psa_ready())
+    return false;
+  psa_key_id_t id =
+      import_p256(PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1), PSA_KEY_USAGE_DERIVE, PSA_ALG_ECDH, priv, 32);
+  if (id == 0)
+    return false;
+  uint8_t pub[65];
+  to_uncompressed(peer_pub, pub);
+  size_t olen = 0;
+  // Raw agreement returns the 32 byte x coordinate, the same value mbedtls_ecdh_compute_shared gave.
+  psa_status_t st = psa_raw_key_agreement(PSA_ALG_ECDH, id, pub, sizeof(pub), shared_out, 32, &olen);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS && olen == 32;
 }
 
 }  // namespace bluetti

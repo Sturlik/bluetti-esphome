@@ -160,8 +160,9 @@ void BluettiBLE::on_services_found_() {
   uint32_t slot = next_handshake_slot_ms;
   uint32_t delay = (static_cast<int32_t>(slot - now) > 0) ? (slot - now) : 0;
   next_handshake_slot_ms = now + delay + HANDSHAKE_STAGGER_MS;
-  if (delay > 0)
+  if (delay > 0) {
     ESP_LOGD(TAG, "[%s] Delaying subscription by %" PRIu32 " ms", this->parent()->address_str(), delay);
+  }
 
   this->set_timeout("subscribe", delay, [this]() {
     if (!this->connection_up_)
